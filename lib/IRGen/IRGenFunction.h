@@ -619,6 +619,13 @@ public:
 
   void withLocalStackPackAllocs(llvm::function_ref<void()> fn);
 
+  /// The on-stack packs that still have to be cleaned up, in the order in which
+  /// they were allocated.
+  ArrayRef<StackPackAlloc> getOutstandingStackPackAllocs() const {
+    return OutstandingStackPackAllocs.getArrayRef();
+  }
+  void clearOutstandingStackPackAllocs() { OutstandingStackPackAllocs.clear(); }
+
   /// Emit a load of a reference to the given Objective-C selector.
   llvm::Value *emitObjCSelectorRefLoad(StringRef selector);
 
