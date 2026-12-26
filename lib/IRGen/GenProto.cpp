@@ -4260,8 +4260,24 @@ Size NecessaryBindings::getBufferSize(IRGenModule &IGM) const {
 
 void NecessaryBindings::restore(IRGenFunction &IGF, Address buffer,
                                 MetadataState metadataState) const {
-  bindFromGenericRequirementsBuffer(IGF, getRequirements(), buffer,
+  bindFromGenericRequirementsBuffer(IGF, RequirementsSet.getArrayRef(), buffer,
                                     metadataState, SubMap);
+
+  size_t index = RequirementsSet.size();
+  for (auto &env : Environments) {
+    bindFromGenericRequirementsBuffer(IGF, env.Requirements,
+                                      projectBindings(IGF, buffer, index),
+                                      metadataState, env.SubMap);
+    index += env.Requirements.size();
+  }
+}
+
+Address NecessaryBindings::projectBindings(IRGenFunction &IGF, Address buffer,
+                                           size_t i) {
+  buffer = IGF.Builder.CreateElementBitCast(buffer, IGF.IGM.TypeMetadataPtrTy);
+  if (i == 0)
+    return buffer;
+  return IGF.Builder.CreateConstArrayGEP(buffer, i, IGF.IGM.getPointerSize());
 }
 
 void NecessaryBindings::save(IRGenFunction &IGF, Address buffer,
@@ -4269,9 +4285,31 @@ void NecessaryBindings::save(IRGenFunction &IGF, Address buffer,
   SubstitutionMap subsToPass = replacementSubstitutions.has_value()
     ? replacementSubstitutions.value()
     : SubMap;
-  emitInitOfGenericRequirementsBuffer(IGF, getRequirements(), buffer,
-                                      MetadataState::Complete, subsToPass,
-                                      /*onHeapPacks=*/!NoEscape);
+  emitInitOfGenericRequirementsBuffer(IGF, RequirementsSet.getArrayRef(),
+                                      buffer, MetadataState::Complete,
+                                      subsToPass, /*onHeapPacks=*/!NoEscape);
+
+  if (Environments.empty())
+    return;
+
+  // The replacement substitutions have the same structure, but they can be
+  // written in terms of the archetypes of another generic environment.
+  SmallVector<GenericEnvironment *, 1> genericEnvs;
+  collectEnvironments(subsToPass, genericEnvs);
+  assert(genericEnvs.size() == Environments.size());
+
+  size_t index = RequirementsSet.size();
+  for (auto i : indices(Environments)) {
+    auto &requirements = Environments[i].Requirements;
+    auto envSubs = genericEnvs[i]->getForwardingSubstitutionMap();
+    assert(genericEnvs[i]->getGenericSignature()->isEqual(
+        Environments[i].SubMap.getGenericSignature()));
+    emitInitOfGenericRequirementsBuffer(IGF, requirements,
+                                        projectBindings(IGF, buffer, index),
+                                        MetadataState::Complete, envSubs,
+                                        /*onHeapPacks=*/!NoEscape);
+    index += requirements.size();
+  }
 }
 
 llvm::Value *irgen::emitWitnessTableRef(IRGenFunction &IGF,
@@ -4552,6 +4590,57 @@ void NecessaryBindings::computeBindings(
                                         [&](GenericRequirement requirement) {
     addRequirement(requirement);
   });
+
+  //  - the components of packs that can't be recovered from the pack
+  SmallVector<GenericEnvironment *, 1> genericEnvs;
+  collectEnvironments(SubMap, genericEnvs);
+  for (auto *genericEnv : genericEnvs) {
+    EnvironmentBindings env;
+    env.SubMap = genericEnv->getForwardingSubstitutionMap();
+
+    // The signature of a local archetype's environment begins with the outer
+    // generic parameters, which aren't needed for the local archetype.
+    bool isLocal = genericEnv->getKind() != GenericEnvironment::Kind::Primary;
+    auto sig = genericEnv->getGenericSignature().getCanonicalSignature();
+    enumerateGenericSignatureRequirements(
+        sig, [&](GenericRequirement requirement) {
+          auto *root = requirement.getTypeParameter()->getRootGenericParam();
+          if (!isLocal || root->getDepth() == sig->getMaxDepth())
+            env.Requirements.push_back(requirement);
+        });
+    Environments.push_back(std::move(env));
+  }
+}
+
+void NecessaryBindings::collectEnvironments(
+    SubstitutionMap subs, SmallVectorImpl<GenericEnvironment *> &result) const {
+  llvm::SmallPtrSet<GenericEnvironment *, 2> visited;
+
+  for (auto requirement : RequirementsSet) {
+    if (!requirement.isAnyPack())
+      continue;
+
+    auto packType = dyn_cast<PackType>(
+        requirement.getTypeParameter().subst(subs)->getCanonicalType());
+    if (!packType)
+      continue;
+
+    // The bindings of a forwarded pack parameter are sufficient by themselves.
+    if (auto expansion = packType.unwrapSingletonPackExpansion())
+      if (isa<PackArchetypeType>(expansion.getPatternType()))
+        continue;
+
+    packType.visit([&](CanType component) {
+      // The metadata of an opaque type can be produced anywhere. Its generic
+      // arguments are visited separately.
+      auto archetype = dyn_cast<ArchetypeType>(component);
+      if (!archetype || isa<OpaqueTypeArchetypeType>(archetype))
+        return;
+      auto *env = archetype->getGenericEnvironment();
+      if (visited.insert(env).second)
+        result.push_back(env);
+    });
+  }
 }
 
 /// The information we need to record in generic type metadata
@@ -4768,7 +4857,15 @@ void irgen::bindGenericRequirement(IRGenFunction &IGF,
   assert(value->getType() == requirement.getType(IGF.IGM));
   switch (requirement.getKind()) {
   case GenericRequirement::Kind::Shape: {
-    assert(isa<ArchetypeType>(type));
+    if (isa<PackType>(type)) {
+      // Shape expressions are looked up by their reduced shape.
+      type = type->getReducedShape();
+      // Don't replace a constant shape with a dynamic value.
+      if (!type->hasArchetype())
+        break;
+    } else {
+      assert(isa<ArchetypeType>(type));
+    }
     auto kind = LocalTypeDataKind::forPackShapeExpression();
     IGF.setUnscopedLocalTypeData(type, kind, value);
     break;

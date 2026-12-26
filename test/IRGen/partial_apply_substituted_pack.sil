@@ -1,0 +1,154 @@
+// RUN: %target-swift-frontend -emit-irgen -module-name main %s -target %target-swift-5.9-abi-triple | %FileCheck %s -DINT=i%target-ptrsize
+// REQUIRES: concurrency
+
+sil_stage canonical
+
+import Builtin
+import Swift
+import _Concurrency
+
+public protocol P {}
+
+sil @sync_callee : $@convention(thin) <each T> (Builtin.Int32) -> ()
+sil @async_callee : $@convention(thin) @async <each T> (Builtin.Int32) -> ()
+sil @conformance_callee : $@convention(thin) <each T where repeat each T : P> (Builtin.Int32) -> ()
+
+// The context stores the pack for the callee, followed by the generic arguments
+// of the caller, which are needed to find the metadata of the pack's components.
+//
+// CHECK-LABEL: define{{.*}} swiftcc { ptr, ptr } @apply_sync(
+// CHECK:         [[SHAPE:%.*]] = add [[INT]] %1, 1
+// CHECK:         store [[INT]] [[SHAPE]], ptr [[BINDINGS:%.*]], align
+// CHECK:         [[SLOT:%.*]] = getelementptr inbounds ptr, ptr [[BINDINGS]], i32 1
+// CHECK:         [[HEAP_PACK:%.*]] = call swiftcc ptr @swift_allocateMetadataPack(ptr {{%.*}}, [[INT]] [[SHAPE]])
+// CHECK:         store ptr [[HEAP_PACK]], ptr [[SLOT]]
+// CHECK:         [[ENV:%.*]] = getelementptr inbounds ptr, ptr [[BINDINGS]], i32 2
+// CHECK:         store [[INT]] %1, ptr [[ENV]]
+// CHECK:         [[SLOT:%.*]] = getelementptr inbounds ptr, ptr [[ENV]], i32 1
+// CHECK:         store ptr %First, ptr [[SLOT]]
+// CHECK:         [[SLOT:%.*]] = getelementptr inbounds ptr, ptr [[ENV]], i32 2
+// CHECK:         [[HEAP_REST:%.*]] = call swiftcc ptr @swift_allocateMetadataPack(ptr %"each Rest", [[INT]] %1)
+// CHECK:         store ptr [[HEAP_REST]], ptr [[SLOT]]
+//
+// CHECK-LABEL: define internal swiftcc void @__swift_closure_destructor(
+// CHECK:         [[SHAPE:%.*]] = load [[INT]], ptr [[BINDINGS:%.*]], align
+// CHECK:         [[SLOT:%.*]] = getelementptr inbounds ptr, ptr [[BINDINGS]], i32 1
+// CHECK:         [[PACK:%.*]] = load ptr, ptr [[SLOT]]
+// CHECK:         [[ENV:%.*]] = getelementptr inbounds ptr, ptr [[BINDINGS]], i32 2
+// CHECK:         load [[INT]], ptr [[ENV]]
+// CHECK:         [[SLOT:%.*]] = getelementptr inbounds ptr, ptr [[ENV]], i32 1
+// CHECK:         %First = load ptr, ptr [[SLOT]]
+// CHECK:         [[SLOT:%.*]] = getelementptr inbounds ptr, ptr [[ENV]], i32 2
+// CHECK:         %"each Rest" = load ptr, ptr [[SLOT]]
+//
+// CHECK-LABEL: define internal swiftcc void @"$s11sync_calleeTA"(
+// CHECK:         [[SHAPE:%.*]] = load [[INT]], ptr [[BINDINGS:%.*]], align
+// CHECK:         [[SLOT:%.*]] = getelementptr inbounds ptr, ptr [[BINDINGS]], i32 1
+// CHECK:         [[PACK:%.*]] = load ptr, ptr [[SLOT]]
+// CHECK:         [[ENV:%.*]] = getelementptr inbounds ptr, ptr [[BINDINGS]], i32 2
+// CHECK:         load [[INT]], ptr [[ENV]]
+// CHECK:         [[SLOT:%.*]] = getelementptr inbounds ptr, ptr [[ENV]], i32 1
+// CHECK:         %First = load ptr, ptr [[SLOT]]
+// CHECK:         [[SLOT:%.*]] = getelementptr inbounds ptr, ptr [[ENV]], i32 2
+// CHECK:         %"each Rest" = load ptr, ptr [[SLOT]]
+// CHECK:         call swiftcc void @sync_callee(i32 {{%.*}}, [[INT]] [[SHAPE]], ptr [[PACK]])
+sil @apply_sync : $@convention(thin) <First, each Rest> (Builtin.Int32) -> @owned @callee_guaranteed () -> () {
+bb0(%0 : $Builtin.Int32):
+  %1 = function_ref @sync_callee : $@convention(thin) <each T> (Builtin.Int32) -> ()
+  %2 = partial_apply [callee_guaranteed] %1<Pack{First, repeat each Rest}>(%0) : $@convention(thin) <each T> (Builtin.Int32) -> ()
+  return %2 : $@callee_guaranteed () -> ()
+}
+
+// The forwarder passes the stored pack. It doesn't build another one with the task
+// allocator.
+//
+// CHECK-LABEL: define{{.*}} swiftcc { ptr, ptr } @apply_async(
+// CHECK:         [[SHAPE:%.*]] = add [[INT]] %1, 1
+// CHECK:         store [[INT]] [[SHAPE]], ptr [[BINDINGS:%.*]], align
+// CHECK:         [[SLOT:%.*]] = getelementptr inbounds ptr, ptr [[BINDINGS]], i32 1
+// CHECK:         [[HEAP_PACK:%.*]] = call swiftcc ptr @swift_allocateMetadataPack(ptr {{%.*}}, [[INT]] [[SHAPE]])
+// CHECK:         store ptr [[HEAP_PACK]], ptr [[SLOT]]
+// CHECK:         [[ENV:%.*]] = getelementptr inbounds ptr, ptr [[BINDINGS]], i32 2
+// CHECK:         store [[INT]] %1, ptr [[ENV]]
+// CHECK:         [[SLOT:%.*]] = getelementptr inbounds ptr, ptr [[ENV]], i32 1
+// CHECK:         store ptr %First, ptr [[SLOT]]
+// CHECK:         [[SLOT:%.*]] = getelementptr inbounds ptr, ptr [[ENV]], i32 2
+// CHECK:         [[HEAP_REST:%.*]] = call swiftcc ptr @swift_allocateMetadataPack(ptr %"each Rest", [[INT]] %1)
+// CHECK:         store ptr [[HEAP_REST]], ptr [[SLOT]]
+//
+// CHECK-LABEL: define internal swift{{(tail)?}}cc void @"$s12async_calleeTA"(
+// CHECK:         [[SHAPE:%.*]] = load [[INT]], ptr [[BINDINGS:%.*]], align
+// CHECK:         [[SLOT:%.*]] = getelementptr inbounds ptr, ptr [[BINDINGS]], i32 1
+// CHECK:         [[PACK:%.*]] = load ptr, ptr [[SLOT]]
+// CHECK:         [[ENV:%.*]] = getelementptr inbounds ptr, ptr [[BINDINGS]], i32 2
+// CHECK:         load [[INT]], ptr [[ENV]]
+// CHECK:         [[SLOT:%.*]] = getelementptr inbounds ptr, ptr [[ENV]], i32 1
+// CHECK:         %First = load ptr, ptr [[SLOT]]
+// CHECK:         [[SLOT:%.*]] = getelementptr inbounds ptr, ptr [[ENV]], i32 2
+// CHECK:         %"each Rest" = load ptr, ptr [[SLOT]]
+// CHECK:         [[CONTEXT:%.*]] = call swiftcc ptr @swift_task_alloc(
+// CHECK-NOT:     @swift_task_alloc
+// CHECK:         @llvm.coro.suspend.async{{.*}} @async_callee, ptr [[CONTEXT]], i32 {{%.*}}, [[INT]] [[SHAPE]], ptr [[PACK]])
+sil @apply_async : $@convention(thin) <First, each Rest> (Builtin.Int32) -> @owned @async @callee_guaranteed () -> () {
+bb0(%0 : $Builtin.Int32):
+  %1 = function_ref @async_callee : $@convention(thin) @async <each T> (Builtin.Int32) -> ()
+  %2 = partial_apply [callee_guaranteed] %1<Pack{First, repeat each Rest}>(%0) : $@convention(thin) @async <each T> (Builtin.Int32) -> ()
+  return %2 : $@async @callee_guaranteed () -> ()
+}
+
+// CHECK-LABEL: define{{.*}} swiftcc { ptr, ptr } @apply_conformance(
+// CHECK:         [[HEAP_WTABLES:%.*]] = call swiftcc ptr @swift_allocateWitnessTablePack(
+// CHECK:         store ptr %First.P, ptr
+// CHECK:         [[HEAP_REST_WTABLES:%.*]] = call swiftcc ptr @swift_allocateWitnessTablePack(ptr %"each Rest.P", [[INT]] %1)
+//
+// CHECK-LABEL: define internal swiftcc void @"$s18conformance_calleeTA"(
+// CHECK:         [[SHAPE:%.*]] = load [[INT]], ptr [[BINDINGS:%.*]], align
+// CHECK:         [[SLOT:%.*]] = getelementptr inbounds ptr, ptr [[BINDINGS]], i32 1
+// CHECK:         [[PACK:%.*]] = load ptr, ptr [[SLOT]]
+// CHECK:         [[SLOT:%.*]] = getelementptr inbounds ptr, ptr [[BINDINGS]], i32 2
+// CHECK:         [[WTABLES:%.*]] = load ptr, ptr [[SLOT]]
+// CHECK:         %First.P = load ptr, ptr
+// CHECK:         %"each Rest.P" = load ptr, ptr
+// CHECK:         call swiftcc void @conformance_callee(i32 {{%.*}}, [[INT]] [[SHAPE]], ptr [[PACK]], ptr [[WTABLES]])
+sil @apply_conformance : $@convention(thin) <First, each Rest where First : P, repeat each Rest : P> (Builtin.Int32) -> @owned @callee_guaranteed () -> () {
+bb0(%0 : $Builtin.Int32):
+  %1 = function_ref @conformance_callee : $@convention(thin) <each T where repeat each T : P> (Builtin.Int32) -> ()
+  %2 = partial_apply [callee_guaranteed] %1<Pack{First, repeat each Rest}>(%0) : $@convention(thin) <each T where repeat each T : P> (Builtin.Int32) -> ()
+  return %2 : $@callee_guaranteed () -> ()
+}
+
+// The shape is a constant, so it is not stored.
+//
+// CHECK-LABEL: define{{.*}} swiftcc { ptr, ptr } @apply_scalars(
+// CHECK:         [[HEAP_PACK:%.*]] = call swiftcc ptr @swift_allocateMetadataPack(ptr {{%.*}}, [[INT]] 2)
+// CHECK:         store ptr [[HEAP_PACK]], ptr [[BINDINGS:%.*]], align
+//
+// CHECK-LABEL: define internal swiftcc void @"$s11sync_calleeTA.{{[0-9]+}}"(
+// CHECK:         [[PACK:%.*]] = load ptr, ptr
+// CHECK:         %A = load ptr, ptr
+// CHECK:         %B = load ptr, ptr
+// CHECK:         call swiftcc void @sync_callee(i32 {{%.*}}, [[INT]] 2, ptr [[PACK]])
+sil @apply_scalars : $@convention(thin) <A, B> (Builtin.Int32) -> @owned @callee_guaranteed () -> () {
+bb0(%0 : $Builtin.Int32):
+  %1 = function_ref @sync_callee : $@convention(thin) <each T> (Builtin.Int32) -> ()
+  %2 = partial_apply [callee_guaranteed] %1<Pack{A, B}>(%0) : $@convention(thin) <each T> (Builtin.Int32) -> ()
+  return %2 : $@callee_guaranteed () -> ()
+}
+
+// Nothing else is stored if the pack is forwarded.
+//
+// CHECK-LABEL: define{{.*}} swiftcc { ptr, ptr } @apply_forwarded(
+// CHECK-NOT:     store ptr %First, ptr {{%[0-9]}}
+// CHECK:         call swiftcc ptr @swift_allocateMetadataPack(ptr %"each Rest", [[INT]] %1)
+// CHECK-NOT:     @swift_allocateMetadataPack
+// CHECK:         ret { ptr, ptr }
+//
+// CHECK-LABEL: define internal swiftcc void @"$s11sync_calleeTA.{{[0-9]+}}"(
+// CHECK-NOT:     %First = load
+// CHECK:         call swiftcc void @sync_callee(
+sil @apply_forwarded : $@convention(thin) <First, each Rest> (Builtin.Int32) -> @owned @callee_guaranteed () -> () {
+bb0(%0 : $Builtin.Int32):
+  %1 = function_ref @sync_callee : $@convention(thin) <each T> (Builtin.Int32) -> ()
+  %2 = partial_apply [callee_guaranteed] %1<Pack{repeat each Rest}>(%0) : $@convention(thin) <each T> (Builtin.Int32) -> ()
+  return %2 : $@callee_guaranteed () -> ()
+}
