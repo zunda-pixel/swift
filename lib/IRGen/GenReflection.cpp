@@ -1456,18 +1456,20 @@ public:
         OrigCalleeType->isPseudogeneric())
       return false;
 
-    auto &Bindings = Layout.getBindings();
-    for (unsigned i = 0; i < Bindings.size(); ++i) {
+    bool BindsLocalArchetype = false;
+    Layout.getBindings().forEach(
+        [&](GenericRequirement Binding, SubstitutionMap BindingSubs) {
       // Skip protocol requirements and counts.  It shouldn't be possible
       // to get an opened existential type in a conformance requirement
       // without having one in the generic arguments.
-      if (!Bindings[i].isAnyMetadata())
-        continue;
+      if (!Binding.isAnyMetadata())
+        return;
 
-      if (Bindings[i].getTypeParameter().subst(Bindings.getSubstitutionMap())
-            ->hasLocalArchetype())
-        return true;
-    }
+      if (Binding.getTypeParameter().subst(BindingSubs)->hasLocalArchetype())
+        BindsLocalArchetype = true;
+    });
+    if (BindsLocalArchetype)
+      return true;
 
     auto ElementTypes =
         Layout.getElementTypes().slice(Layout.getIndexAfterBindings());
@@ -1503,25 +1505,27 @@ public:
     // Any generic parameters that are not fulfilled are passed in via the
     // bindings. Structural types are decomposed, so emit the contents of
     // the bindings structure directly.
-    auto &Bindings = Layout.getBindings();
-    for (unsigned i = 0; i < Bindings.size(); ++i) {
-      switch (Bindings[i].getKind()) {
+    unsigned NextIndex = 0;
+    Layout.getBindings().forEach(
+        [&](GenericRequirement Binding, SubstitutionMap BindingSubs) {
+      auto Index = NextIndex++;
+      switch (Binding.getKind()) {
       case GenericRequirement::Kind::Shape:
       case GenericRequirement::Kind::Metadata:
       case GenericRequirement::Kind::MetadataPack:
       case GenericRequirement::Kind::Value: {
         auto Kind = Entry::Kind::Metadata;
 
-        if (Bindings[i].getKind() == GenericRequirement::Kind::Shape) {
+        if (Binding.getKind() == GenericRequirement::Kind::Shape) {
           Kind = Entry::Kind::Shape;
         }
 
-        if (Bindings[i].getKind() == GenericRequirement::Kind::Value) {
+        if (Binding.getKind() == GenericRequirement::Kind::Value) {
           Kind = Entry::Kind::Value;
         }
 
-        auto Source = SourceBuilder.createClosureBinding(i);
-        auto BindingType = Bindings[i].getTypeParameter().subst(Subs);
+        auto Source = SourceBuilder.createClosureBinding(Index);
+        auto BindingType = Binding.getTypeParameter().subst(BindingSubs);
         auto InterfaceType = BindingType->mapTypeOutOfEnvironment();
         SourceMap.emplace_back(Kind, InterfaceType->getCanonicalType(), Source);
         break;
@@ -1531,7 +1535,7 @@ public:
         // Skip protocol requirements (FIXME: for now?)
         break;
       }
-    }
+    });
 
     // Check if any requirements were fulfilled by metadata stored inside a
     // captured value.
