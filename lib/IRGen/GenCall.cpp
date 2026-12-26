@@ -3293,6 +3293,7 @@ class AsyncCallEmission final : public CallEmission {
   Address contextBuffer;
   Address context;
   llvm::Value *calleeFunction = nullptr;
+  llvm::Value *dynamicContextSize32 = nullptr;
   llvm::Value *currentResumeFn = nullptr;
   Size staticContextSize = Size(0);
   std::optional<AsyncContextLayout> asyncContextLayout;
@@ -3329,12 +3330,21 @@ public:
     super::begin();
     assert(!contextBuffer.isValid());
     assert(!context.isValid());
-    auto layout = getAsyncContextLayout();
-    // Allocate space for the async context.
 
-    llvm::Value *dynamicContextSize32;
     std::tie(calleeFunction, dynamicContextSize32) =
         getAsyncFunctionAndSize(IGF, CurCallee.getFunctionPointer());
+  }
+  /// Allocate space for the async context.
+  ///
+  /// The context is freed as soon as the call returns, but lowering the
+  /// arguments can allocate pack metadata with the task allocator that lives
+  /// longer than the call. Task allocations must be freed in reverse order, so
+  /// this has to happen after the arguments have been lowered.
+  void allocateContext() {
+    assert(!contextBuffer.isValid());
+    assert(!context.isValid());
+    auto layout = getAsyncContextLayout();
+
     auto *dynamicContextSize =
         IGF.Builder.CreateZExt(dynamicContextSize32, IGF.IGM.SizeTy);
     if (auto staticSize = dyn_cast<llvm::ConstantInt>(dynamicContextSize)) {
@@ -3459,6 +3469,8 @@ public:
   }
   void setArgs(Explosion &original, bool isOutlined,
                WitnessMetadata *witnessMetadata) override {
+    allocateContext();
+
     Explosion asyncExplosion;
     // Convert arguments to a representation appropriate to the calling
     // convention.
