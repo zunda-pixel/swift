@@ -682,8 +682,6 @@ func swift_release_n_(object: UnsafeMutablePointer<HeapObject>?, n: UInt32, isBo
     unsafe storeRelaxed(refcount, newValue: HeapObject.immortalRefCount | (doNotFree ? HeapObject.doNotFreeBit : 0))
 
     if isBoxRelease {
-        // _swift_embedded_invoke_box_destroy only runs the boxed payload's
-        // destroy witness and doesn't deallocate the box.
         unsafe _swift_embedded_invoke_box_destroy(object)
         unsafe swift_deallocBox(UnsafeMutableRawPointer(object))
     } else {
