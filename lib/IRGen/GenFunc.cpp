@@ -102,6 +102,7 @@
 #include "GenHeap.h"
 #include "GenMeta.h"
 #include "GenObjC.h"
+#include "GenPack.h"
 #include "GenPointerAuth.h"
 #include "GenPoly.h"
 #include "GenProto.h"
@@ -1139,6 +1140,17 @@ protected:
   Explosion args;
   StackAddress resultValueAddr;
 
+  /// A stack copy of a captured value that is passed indirectly at +1.
+  struct ArgumentTemporary {
+    SILType Type;
+    const TypeInfo &TI;
+    StackAddress Addr;
+    /// The number of outstanding on-stack packs that were allocated before this
+    /// temporary.
+    size_t NumPacksBefore;
+  };
+  SmallVector<ArgumentTemporary, 4> argumentTemporaries;
+
   PartialApplicationForwarderEmission(
       IRGenModule &IGM, IRGenFunction &subIGF, llvm::Function *fwd,
       const std::optional<FunctionPointer> &staticFnPtr, bool calleeHasContext,
@@ -1317,6 +1329,46 @@ public:
   void addPolymorphicArguments(Explosion polyArgs) {
     polyArgs.transferInto(args, polyArgs.size());
   }
+
+  /// Allocate a temporary for a captured value. It is deallocated by
+  /// \c deallocateTemporaries.
+  Address allocateArgumentTemporary(const TypeInfo &TI, SILType type) {
+    auto addr = TI.allocateStack(subIGF, type, "arg.temp");
+    argumentTemporaries.push_back(
+        {type, TI, addr, subIGF.getOutstandingStackPackAllocs().size()});
+    return addr.getAddress();
+  }
+
+  /// Whether the callee may be passed pointers to memory that the forwarder
+  /// allocated on its stack.
+  bool hasTemporaries() const {
+    return !argumentTemporaries.empty() ||
+           !subIGF.getOutstandingStackPackAllocs().empty();
+  }
+
+  /// Emit the deallocation of the argument temporaries and of the on-stack
+  /// packs. There is no dealloc_pack_metadata in a forwarder, so nothing else
+  /// deallocates the packs.
+  ///
+  /// The two kinds of allocations can be interleaved, and the task allocator
+  /// requires that they are deallocated in the reverse order.
+  void deallocateTemporaries() {
+    auto packs = subIGF.getOutstandingStackPackAllocs();
+    for (auto &temporary : llvm::reverse(argumentTemporaries)) {
+      cleanupStackAllocPacks(subIGF,
+                             packs.drop_front(temporary.NumPacksBefore));
+      packs = packs.take_front(temporary.NumPacksBefore);
+      temporary.TI.deallocateStack(subIGF, temporary.Addr, temporary.Type);
+    }
+    cleanupStackAllocPacks(subIGF, packs);
+  }
+
+  /// Forget the temporaries once they are deallocated on all paths.
+  void clearTemporaries() {
+    argumentTemporaries.clear();
+    subIGF.clearOutstandingStackPackAllocs();
+  }
+
   virtual llvm::CallInst *createCall(FunctionPointer &fnPtr) = 0;
   virtual void createReturn(llvm::CallInst *call) = 0;
   virtual void end(){};
@@ -1613,10 +1665,14 @@ public:
       arguments.push_back(arg);
     auto resultTy =
         cast<llvm::StructType>(signature.getType()->getReturnType());
-    return subIGF.emitSuspendAsyncCall(asyncContextIndex, resultTy, arguments);
+    auto *call =
+        subIGF.emitSuspendAsyncCall(asyncContextIndex, resultTy, arguments);
+    // The context was allocated last, so it has to be deallocated before the
+    // temporaries.
+    emitDeallocAsyncContext(subIGF, calleeContextBuffer);
+    return call;
   }
   void createReturn(llvm::CallInst *call) override {
-    emitDeallocAsyncContext(subIGF, calleeContextBuffer);
     forwardAsyncCallResult(subIGF, origType, layout, call);
   }
   void end() override {
@@ -1822,6 +1878,9 @@ public:
 
     auto isResume = llvm::ConstantInt::get(IGM.Int1Ty, /*isAbort*/ false);
     auto *call = subIGF.Builder.CreateCall(contFn, {calleeHandle, isResume});
+    // The callee can use the temporaries until it finishes, and code after
+    // coro_end is not part of the continuation.
+    deallocateTemporaries();
 
     /// Emit coro_end for results and forward them
     ///
@@ -1851,6 +1910,8 @@ public:
     subIGF.Builder.SetInsertPoint(unwindBB);
     auto isUnwind = llvm::ConstantInt::get(IGM.Int1Ty, /*isAbort*/ true);
     subIGF.Builder.CreateCall(contFn, {calleeHandle, isUnwind});
+    deallocateTemporaries();
+    clearTemporaries();
     subIGF.Builder.CreateIntrinsicCall(llvm::Intrinsic::coro_end,
                                        {fwdHandle, isUnwind, noneToken});
     subIGF.Builder.CreateBr(cleanupBB);
@@ -2060,13 +2121,6 @@ static llvm::Value *emitPartialApplicationForwarder(
       substType, outType, subs, layout, conventions);
   emission->begin();
   emission->gatherArgumentsFromApply();
-
-  struct AddressToDeallocate {
-    SILType Type;
-    const TypeInfo &TI;
-    StackAddress Addr;
-  };
-  SmallVector<AddressToDeallocate, 4> addressesToDeallocate;
 
   bool dependsOnContextLifetime = false;
   bool consumesContext;
@@ -2293,26 +2347,20 @@ static llvm::Value *emitPartialApplicationForwarder(
       case ParameterConvention::Indirect_In_CXX:
       case ParameterConvention::Indirect_In: {
 
-        auto initStackCopy = [&addressesToDeallocate, &needsAllocas, &param,
+        auto initStackCopy = [&emission, &param,
                               &subIGF](const TypeInfo &fieldTI, SILType fieldTy,
                                        Address fieldAddr, bool isTake) {
           // The +1 argument is passed indirectly, so we need to copy or move
           // into a temporary.
-          needsAllocas = true;
-          auto stackAddr = fieldTI.allocateStack(subIGF, fieldTy, "arg.temp");
-          auto addressPointer = stackAddr.getAddress().getAddress();
+          auto stackAddr =
+              emission->allocateArgumentTemporary(fieldTI, fieldTy);
           if (isTake)
-            fieldTI.initializeWithTake(subIGF, stackAddr.getAddress(),
-                                       fieldAddr, fieldTy, false,
-                                       /*zeroizeIfSensitive=*/false);
+            fieldTI.initializeWithTake(subIGF, stackAddr, fieldAddr, fieldTy,
+                                       false, /*zeroizeIfSensitive=*/false);
           else
-            fieldTI.initializeWithCopy(subIGF, stackAddr.getAddress(),
-                                       fieldAddr, fieldTy, false);
-          param.add(addressPointer);
-
-          // Remember to deallocate later.
-          addressesToDeallocate.push_back(
-              AddressToDeallocate{fieldTy, fieldTI, stackAddr});
+            fieldTI.initializeWithCopy(subIGF, stackAddr, fieldAddr, fieldTy,
+                                       false);
+          param.add(stackAddr.getAddress());
         };
 
         if (capturesIndirectArgumentByAddress(outType, fieldConvention,
@@ -2545,17 +2593,14 @@ static llvm::Value *emitPartialApplicationForwarder(
 
   llvm::CallInst *call = emission->createCall(fnPtr);
 
-  if (!origType->isAsync() && !origType->isCoroutine() && addressesToDeallocate.empty() &&
-      !needsAllocas &&  (!consumesContext || !dependsOnContextLifetime))
+  if (!origType->isAsync() && !origType->isCoroutine() &&
+      !emission->hasTemporaries() && !needsAllocas &&
+      (!consumesContext || !dependsOnContextLifetime))
     call->setTailCall();
 
-  // Deallocate everything we allocated above.
-  // FIXME: exceptions?
-  for (auto &entry : addressesToDeallocate) {
-    entry.TI.deallocateStack(subIGF, entry.Addr, entry.Type);
-  }
-  
-  // If the parameters depended on the context, consume the context now.
+  // If the parameters depended on the context, consume the context now. This can
+  // use type metadata that was built from the on-stack packs, or build more of
+  // them, so it has to happen before they are deallocated.
   if (rawData && consumesContext && dependsOnContextLifetime) {
     assert(!outType->isTrivialNoEscape() &&
            "Trivial closure context must not be released");
@@ -2563,6 +2608,11 @@ static llvm::Value *emitPartialApplicationForwarder(
                           unownedFields, outType->isNoEscape(),
                           outType->isNondeinitable());
   }
+
+  // Deallocate everything we allocated above.
+  // FIXME: exceptions?
+  emission->deallocateTemporaries();
+  emission->clearTemporaries();
 
   emission->createReturn(call);
   emission->end();
